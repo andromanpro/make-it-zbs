@@ -103,9 +103,10 @@ class BuildReleaseTests(unittest.TestCase):
         source.write_bytes(b"payload")
         self.assertEqual(build_release.sha256(source), hashlib.sha256(b"payload").hexdigest())
 
-        with mock.patch.dict(os.environ, {"SOURCE_DATE_EPOCH": "123"}):
+        # Replace the mapping without changing the environment inherited by Git.
+        with mock.patch.object(build_release.os, "environ", {"SOURCE_DATE_EPOCH": "123"}):
             self.assertEqual(build_release.source_epoch(), 123)
-        with mock.patch.dict(os.environ, {}, clear=True), mock.patch.object(
+        with mock.patch.object(build_release.os, "environ", {}), mock.patch.object(
                 build_release, "run", return_value="456"):
             self.assertEqual(build_release.source_epoch(), 456)
 
@@ -281,7 +282,8 @@ class BuildDistTests(unittest.TestCase):
 
     def test_standalone_runtime_does_not_discover_or_copy_ovm(self):
         self.prepare_sources()
-        with mock.patch.dict(os.environ, {"OSCRIPT_PATH": str(self.ovm / "bin/oscript.exe")}), \
+        environment = dict(os.environ, OSCRIPT_PATH=str(self.ovm / "bin/oscript.exe"))
+        with mock.patch.object(build_dist.os, "environ", environment), \
                 mock.patch.object(build_dist.shutil, "which", side_effect=AssertionError("PATH lookup")):
             prepared = pathlib.Path(build_dist.prepare_private_runtime())
         self.assertFalse((prepared / "lib").exists())
