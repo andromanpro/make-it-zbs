@@ -1,0 +1,78 @@
+name: Dependency audit
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: '47 7 * * 3'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name == 'schedule' && 'scheduled' || 'change' }}
+  cancel-in-progress: true
+
+jobs:
+  audit:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24.12.0
+      - name: Audit root dependencies
+        id: audit
+        run: npm audit
+      - name: Prepare a lockfile patch for review
+        id: candidate
+        if: failure() && (steps.audit.outcome == 'failure') && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/lockfile-review"
+          mkdir -p "$out"
+          for dir in .; do
+            name=package-lock.json
+            test "$dir" = . || name="$dir/package-lock.json"
+            target="$out/$(basename "$dir" | tr . _)"
+            mkdir -p "$target"
+            cp "$dir/package.json" "$name" "$target/"
+            if ! (cd "$target" && npm audit fix --package-lock-only --ignore-scripts --no-fund && npm audit); then
+              echo "Manual review needed for $name" >> "$GITHUB_STEP_SUMMARY"
+              continue
+            fi
+            cmp "$dir/package.json" "$target/package.json" || continue
+            cmp -s "$name" "$target/package-lock.json" && continue
+            node - "$name" "$target/package-lock.json" <<'NODE' || continue
+          const fs = require('node:fs')
+          const [a,b] = process.argv.slice(2).map(p=>JSON.parse(fs.readFileSync(p)).packages)
+          if (Object.keys(a).length !== Object.keys(b).length) process.exit(1)
+          for (const [k,v] of Object.entries(a)) {
+            if (!Object.hasOwn(b,k)) process.exit(1)
+            if (JSON.stringify(v) === JSON.stringify(b[k])) continue
+            const x = String(v.version).split('.'), y = String(b[k].version).split('.')
+            if (!k || ![v.version,b[k].version].every(s=>/^\d+\.\d+\.\d+$/.test(s))) process.exit(1)
+            if (x[0] !== y[0] || x[1] !== y[1] || +x[2] >= +y[2]) process.exit(1)
+            if (!b[k].resolved?.startsWith('https://registry.npmjs.org/') || !b[k].integrity?.startsWith('sha512-')) process.exit(1)
+          }
+          NODE
+            diff -u --label "a/$name" --label "b/$name" "$name" "$target/package-lock.json" > "$out/$(basename "$target").patch" || test $? = 1
+          done
+          if compgen -G "$out/*.patch" > /dev/null; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+            echo 'A patch is available for review. Run tests and build before merging. The current branch still fails its audit.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Save patch without changing the branch
+        if: failure() && steps.candidate.outputs.ready == 'true'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dependency-patch
+          path: ${{ runner.temp }}/lockfile-review/*.patch
+          retention-days: 7
+          if-no-files-found: error
